@@ -4,11 +4,20 @@
 #include <fstream>
 #include <algorithm>
 #include <QMessageBox>
+#include <QTextDocument>
+#include <QTextCursor>
+#include <QTextCharFormat>
+#include <QtConcurrent>
+#include <QProgressDialog>
+#include <QApplication>
 
 
 HGLogWidget::HGLogWidget(std::string lang,QWidget *parent) : QWidget(parent),
 m_lang(lang),
-m_curDisplayIndex(-1)
+m_curDisplayIndex(-1),
+m_searchResultPageSize(100),  // 每页显示100条
+m_searchResultCurrentPage(0),
+m_isSearching(false)
 {
     RWDb::writeAuditTrailLog(loadTranslation(m_lang,"Enter")+loadTranslation(m_lang,"Log"));
     m_auditLogTableNames = RWDb::getAllAuditLogTables();
@@ -84,6 +93,20 @@ HGLogWidget::~HGLogWidget()
     
 }
 void HGLogWidget::slotNext(){
+    if (m_isSearching) {
+        // 搜索模式下的分页
+        int totalPages = (m_searchResults.size() + m_searchResultPageSize - 1) / m_searchResultPageSize;
+        if (m_searchResultCurrentPage < totalPages - 1) {
+            m_searchResultCurrentPage++;
+            displaySearchResults();
+        } else {
+            QMessageBox::warning(this, QString::fromStdString(HG_DEVICE_NAME),
+                             "已经是最后一页");
+        }
+        return;
+    }
+    
+    // 普通模式下的分页
     if (m_curDisplayIndex < 0) return;
     if (m_curDisplayIndex < int(m_auditLogTableNames.size())-1) m_curDisplayIndex++;
     else {
@@ -95,6 +118,19 @@ void HGLogWidget::slotNext(){
     fnReadDB(dbName);
 }
 void HGLogWidget::slotPre(){
+    if (m_isSearching) {
+        // 搜索模式下的分页
+        if (m_searchResultCurrentPage > 0) {
+            m_searchResultCurrentPage--;
+            displaySearchResults();
+        } else {
+            QMessageBox::warning(this, QString::fromStdString(HG_DEVICE_NAME),
+                             "已经是第一页");
+        }
+        return;
+    }
+    
+    // 普通模式下的分页
     if (m_curDisplayIndex < 0) {
         QMessageBox::warning(this, QString::fromStdString(HG_DEVICE_NAME),
                          "已经是第一页");
@@ -115,6 +151,233 @@ int HGLogWidget::getTableNameIndex(const std::string &tableName){
     if (tableName=="") m_curDisplayIndex=m_auditLogTableNames.size()-1;
     return m_curDisplayIndex;
 }
+
+bool HGLogWidget::matchesTimeRange(const std::string& timeStr) {
+    if (m_searchCondition.timeRangeFrom == "" && m_searchCondition.timeRangeTo == "") {
+        return true;
+    }
+    
+    HGExactTime testTimer = HGExactTime::currentTime();
+    TIME_STRUECT timeS;
+    decodeStandardTime(timeStr, timeS);
+    testTimer.tm_year = timeS.year; 
+    testTimer.tm_mon = timeS.month; 
+    testTimer.tm_mday = timeS.day; 
+    
+    if (m_searchCondition.timeRangeFrom != "" && testTimer < m_searchCondition.timeFrom)
+        return false;
+    if (m_searchCondition.timeRangeTo != "" && testTimer > m_searchCondition.timeTo)
+        return false;
+    
+    return true;
+}
+
+bool HGLogWidget::matchesSearchCondition(const std::map<std::string,std::string>& logEntry) {
+    // 检查时间范围
+    auto timeIt = logEntry.find("Time");
+    if (timeIt != logEntry.end()) {
+        if (!matchesTimeRange(timeIt->second)) {
+            return false;
+        }
+    }
+    
+    // 检查关键词
+    if (m_searchCondition.key != "") {
+        bool found = false;
+        std::string keyword = m_searchCondition.key;
+        
+        // 转换为小写进行不区分大小写的搜索
+        std::string lowerKeyword = keyword;
+        std::transform(lowerKeyword.begin(), lowerKeyword.end(), lowerKeyword.begin(), ::tolower);
+        
+        for (const auto& field : {"Time", "Operator", "LogContent"}) {
+            auto it = logEntry.find(field);
+            if (it != logEntry.end()) {
+                std::string lowerValue = it->second;
+                std::transform(lowerValue.begin(), lowerValue.end(), lowerValue.begin(), ::tolower);
+                if (lowerValue.find(lowerKeyword) != std::string::npos) {
+                    found = true;
+                    break;
+                }
+            }
+        }
+        
+        if (!found) return false;
+    }
+    
+    return true;
+}
+
+void HGLogWidget::performGlobalSearch() {
+    m_searchResults.clear();
+    m_searchResultCurrentPage = 0;
+    
+    // 创建进度对话框
+    QProgressDialog progress(QString::fromStdString(loadTranslation(m_lang,"Searching")), 
+                            QString::fromStdString(loadTranslation(m_lang,"Cancel")), 
+                            0, m_auditLogTableNames.size(), this);
+    progress.setWindowModality(Qt::WindowModal);
+    progress.setMinimumDuration(0);
+    
+    // 从最新的表开始搜索
+    for (int i = int(m_auditLogTableNames.size()) - 1; i >= 0; i--) {
+        progress.setValue(m_auditLogTableNames.size() - 1 - i);
+        QApplication::processEvents();
+        
+        if (progress.wasCanceled()) {
+            break;
+        }
+        
+        const std::string& tableName = m_auditLogTableNames[i];
+        
+        // 先检查表中的时间范围是否可能匹配（优化：根据表名快速筛选）
+        // 表名格式: AuditTrailLog_YYYYMMDD
+        if (m_searchCondition.timeRangeFrom != "" || m_searchCondition.timeRangeTo != "") {
+            size_t pos = tableName.find_last_of('_');
+            if (pos != std::string::npos) {
+                std::string tableDate = tableName.substr(pos + 1);
+                if (tableDate.length() == 8) {
+                    int tableYear = atoi(tableDate.substr(0, 4).c_str());
+                    int tableMonth = atoi(tableDate.substr(4, 2).c_str());
+                    int tableDay = atoi(tableDate.substr(6, 2).c_str());
+                    
+                    HGExactTime tableTime = HGExactTime::currentTime();
+                    tableTime.tm_year = tableYear;
+                    tableTime.tm_mon = tableMonth;
+                    tableTime.tm_mday = tableDay;
+                    
+                    // 如果表的时间早于搜索起始时间，跳过（因为表是按时间倒序的）
+                    if (m_searchCondition.timeRangeFrom != "") {
+                        HGExactTime fromTime = m_searchCondition.timeFrom;
+                        fromTime.tm_hour = 0;
+                        fromTime.tm_min = 0;
+                        fromTime.tm_sec = 0;
+                        if (tableTime < fromTime) {
+                            continue;
+                        }
+                    }
+                    
+                    // 如果表的时间晚于搜索结束时间，继续检查（可能包含匹配的数据）
+                    if (m_searchCondition.timeRangeTo != "") {
+                        HGExactTime toTime = m_searchCondition.timeTo;
+                        toTime.tm_hour = 23;
+                        toTime.tm_min = 59;
+                        toTime.tm_sec = 59;
+                        if (tableTime > toTime) {
+                            // 表时间晚于搜索结束时间，但可能包含匹配的数据，继续检查
+                        }
+                    }
+                }
+            }
+        }
+        
+        // 读取表数据
+        std::vector<std::map<std::string,std::string>> loginfos = RWDb::readAuditTrailLog(tableName);
+        
+        // 筛选匹配的记录
+        for (const auto& loginfo : loginfos) {
+            if (matchesSearchCondition(loginfo)) {
+                LogEntry entry;
+                auto it = loginfo.find("Time");
+                if (it != loginfo.end()) entry.time = it->second;
+                
+                it = loginfo.find("LogContent");
+                if (it != loginfo.end()) entry.logContent = it->second;
+                
+                it = loginfo.find("Operator");
+                if (it != loginfo.end()) entry.operatorName = it->second;
+                
+                entry.tableName = tableName;
+                m_searchResults.push_back(entry);
+            }
+        }
+    }
+    
+    progress.setValue(m_auditLogTableNames.size());
+    m_isSearching = true;
+}
+
+void HGLogWidget::highlightKeyword(QTableWidgetItem* item, const std::string& text, const std::string& keyword) {
+    if (keyword.empty() || text.empty()) {
+        item->setText(QString::fromStdString(text));
+        return;
+    }
+    
+    // 使用HTML高亮关键词
+    QString qText = QString::fromStdString(text);
+    QString qKeyword = QString::fromStdString(keyword);
+    
+    // 不区分大小写的高亮
+    QString lowerText = qText.toLower();
+    QString lowerKeyword = qKeyword.toLower();
+    
+    QString highlightedText;
+    int lastPos = 0;
+    int pos = 0;
+    
+    while ((pos = lowerText.indexOf(lowerKeyword, lastPos)) != -1) {
+        // 添加高亮前的文本
+        highlightedText += qText.mid(lastPos, pos - lastPos);
+        // 添加高亮的关键词
+        highlightedText += "<span style='background-color: yellow; color: red; font-weight: bold;'>" 
+                        + qText.mid(pos, qKeyword.length()) 
+                        + "</span>";
+        lastPos = pos + qKeyword.length();
+    }
+    // 添加剩余文本
+    highlightedText += qText.mid(lastPos);
+    
+    item->setText(highlightedText);
+}
+
+void HGLogWidget::displaySearchResults() {
+    m_tableW->clearContents();
+    m_tableW->setRowCount(0);
+    
+    if (m_searchResults.empty()) {
+        m_pageLabel->setText("第0/0页 (共0条)");
+        return;
+    }
+    
+    int totalPages = (m_searchResults.size() + m_searchResultPageSize - 1) / m_searchResultPageSize;
+    int startIdx = m_searchResultCurrentPage * m_searchResultPageSize;
+    int endIdx = std::min(startIdx + m_searchResultPageSize, (int)m_searchResults.size());
+    
+    // 禁用更新以提高性能
+    m_tableW->setUpdatesEnabled(false);
+    
+    // 预分配行数
+    m_tableW->setRowCount(endIdx - startIdx);
+    
+    for (int i = startIdx; i < endIdx; i++) {
+        int row = i - startIdx;
+        const LogEntry& entry = m_searchResults[i];
+        
+        // 时间列
+        QTableWidgetItem* timeItem = new QTableWidgetItem();
+        highlightKeyword(timeItem, entry.time, m_searchCondition.key);
+        m_tableW->setItem(row, 0, timeItem);
+        
+        // 日志内容列
+        QTableWidgetItem* contentItem = new QTableWidgetItem();
+        highlightKeyword(contentItem, entry.logContent, m_searchCondition.key);
+        m_tableW->setItem(row, 1, contentItem);
+        
+        // 操作员列
+        QTableWidgetItem* operatorItem = new QTableWidgetItem();
+        highlightKeyword(operatorItem, entry.operatorName, m_searchCondition.key);
+        m_tableW->setItem(row, 2, operatorItem);
+    }
+    
+    m_tableW->setUpdatesEnabled(true);
+    
+    // 更新页码显示
+    m_pageLabel->setText(QString("第%1/%2页 (共%3条)")
+                        .arg(m_searchResultCurrentPage + 1)
+                        .arg(totalPages)
+                        .arg(m_searchResults.size()));
+}
+
 void HGLogWidget::fnReadDB(const std::string &tableName){
     m_tableW->setRowCount(0);
     HGExactTime start,end,start1,end1;
@@ -246,6 +509,12 @@ void HGLogWidget::slotLogTypeChanged(int index){
     m_logContentMap["Time"]=0;
     m_logContentMap["LogContent"]=1;
     m_logContentMap["Operator"]=2;
+    
+    // 重置搜索状态
+    m_isSearching = false;
+    m_searchResults.clear();
+    m_searchResultCurrentPage = 0;
+    
     switch (index){
         case 0:{
         QStringList headers={QString::fromStdString(loadTranslation(m_lang,"Time")),
@@ -300,11 +569,22 @@ void HGLogWidget::slotTimeTo(QString text){
     m_searchCondition.timeTo.tm_sec = 59;
 }
 void HGLogWidget::slotSearch(){
-    m_tableW->setRowCount(0);
-    fnReadDB(m_auditLogTableNames[m_curDisplayIndex]);
+    if (m_logTypeComboBox->currentIndex() != 0) {
+        // 运行日志模式，使用原来的方式
+        m_tableW->setRowCount(0);
+        fnReadDB(m_auditLogTableNames[m_curDisplayIndex]);
+        return;
+    }
+    
+    // 审计日志模式，执行全局搜索
+    performGlobalSearch();
+    displaySearchResults();
 }
 void HGLogWidget::slotClearSearch(){ 
     m_searchCondition.Clear();
+    m_isSearching = false;
+    m_searchResults.clear();
+    m_searchResultCurrentPage = 0;
     fnReadDB(m_auditLogTableNames[m_curDisplayIndex]);
 }
 void HGLogWidget::slotSaveSearchLog(){
@@ -346,7 +626,10 @@ void HGLogWidget::slotSaveSearchLog(){
             for (int j=0;j<m_tableW->columnCount();j++){
                 std::string key=m_tableW->horizontalHeaderItem(j)->text().toStdString();
                 if (m_tableW->item(i,j)==nullptr) continue;
-                log[key]=m_tableW->item(i,j)->text().toStdString();
+                // 去除HTML标签
+                QString text = m_tableW->item(i,j)->text();
+                text.remove(QRegExp("<[^>]*>"));
+                log[key]=text.toStdString();
             }
             logList.push_back(log);
         }
